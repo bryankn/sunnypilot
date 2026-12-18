@@ -4,7 +4,7 @@ import numpy as np
 
 from openpilot.common.parameterized import parameterized_class
 from cereal import log
-from openpilot.selfdrive.car.cruise import VCruiseHelper, V_CRUISE_MIN, V_CRUISE_MAX, V_CRUISE_INITIAL, IMPERIAL_INCREMENT
+from openpilot.selfdrive.car.cruise import VCruiseHelper, V_CRUISE_MIN, V_CRUISE_MAX, V_CRUISE_INITIAL, V_CRUISE_UNSET, IMPERIAL_INCREMENT
 from cereal import car, custom
 from openpilot.common.constants import CV
 from openpilot.selfdrive.test.longitudinal_maneuvers.maneuver import Maneuver
@@ -44,7 +44,7 @@ class TestCruiseSpeed:
     assert simulation_steady_state == pytest.approx(cruise_speed, abs=.01), f'Did not reach {self.speed} m/s'
 
 
-# TODO: test pcmCruise and pcmCruiseSpeed
+# pcmCruise is covered by TestVCruiseHelperPCM and TestVCruiseHelperPCMNoCruiseSpeed below
 @parameterized_class(('pcm_cruise', 'pcm_cruise_speed'), [(False, True)])
 class TestVCruiseHelper:
   def setup_method(self):
@@ -151,3 +151,194 @@ class TestVCruiseHelper:
           self.enable(float(v_ego), experimental_mode, dynamic_experimental_control)
           assert V_CRUISE_INITIAL <= self.v_cruise_helper.v_cruise_kph <= V_CRUISE_MAX
           assert self.v_cruise_helper.v_cruise_initialized
+
+
+class VCruiseHelperPCMBase:
+  """
+  Shared setup and checks for cars where the PCM handles cruise (pcmCruise=True).
+  """
+  pcm_cruise_speed: bool
+
+  def setup_method(self):
+    self.CP = car.CarParams(pcmCruise=True)
+    self.CP_SP = custom.CarParamsSP(pcmCruiseSpeed=self.pcm_cruise_speed)
+    self.v_cruise_helper = VCruiseHelper(self.CP, self.CP_SP)
+
+  def update(self, enabled, speed=0., speed_cluster=None, available=True, button=None, pressed=False):
+    cruise_state = {"available": available, "speed": speed, "speedCluster": speed if speed_cluster is None else speed_cluster}
+    CS = car.CarState(cruiseState=cruise_state)
+    if button is not None:
+      CS.buttonEvents = [ButtonEvent(type=button, pressed=pressed)]
+    self.v_cruise_helper.update_v_cruise(CS, enabled=enabled, is_metric=True)
+
+  def test_follows_pcm_speed(self):
+    """
+    Asserts the set speed and cluster set speed mirror the PCM while not enabled.
+    """
+    for speed in np.linspace(5, 40, 36):
+      self.update(enabled=False, speed=float(speed), speed_cluster=float(speed) + 1.)
+      assert self.v_cruise_helper.v_cruise_kph == pytest.approx(speed * CV.MS_TO_KPH, abs=1e-3)
+      assert self.v_cruise_helper.v_cruise_cluster_kph == pytest.approx((speed + 1.) * CV.MS_TO_KPH, abs=1e-3)
+      assert self.v_cruise_helper.v_cruise_initialized
+
+  def test_pcm_speed_unset(self):
+    """
+    Asserts a PCM speed of 0 is treated as unset, and -1 is passed through.
+    """
+    self.update(enabled=False, speed=20.)
+    assert self.v_cruise_helper.v_cruise_initialized
+
+    self.update(enabled=False, speed=0.)
+    assert self.v_cruise_helper.v_cruise_kph == V_CRUISE_UNSET
+    assert self.v_cruise_helper.v_cruise_cluster_kph == V_CRUISE_UNSET
+    assert not self.v_cruise_helper.v_cruise_initialized
+
+    self.update(enabled=False, speed=-1.)
+    assert self.v_cruise_helper.v_cruise_kph == -1
+    assert self.v_cruise_helper.v_cruise_cluster_kph == -1
+
+  def test_cruise_unavailable(self):
+    """
+    Asserts the set speed is reset when cruise is not available.
+    """
+    for enabled in (False, True):
+      self.update(enabled=enabled, speed=20.)
+      assert self.v_cruise_helper.v_cruise_initialized
+
+      self.update(enabled=enabled, speed=20., available=False)
+      assert self.v_cruise_helper.v_cruise_kph == V_CRUISE_UNSET
+      assert self.v_cruise_helper.v_cruise_cluster_kph == V_CRUISE_UNSET
+
+  def test_initialize_v_cruise(self):
+    """
+    Asserts initializing the set speed is left to the PCM.
+    """
+    for experimental_mode in (True, False):
+      self.v_cruise_helper.initialize_v_cruise(car.CarState(vEgo=20.), experimental_mode, False)
+      assert not self.v_cruise_helper.v_cruise_initialized
+
+    self.update(enabled=False, speed=20.)
+    v_cruise_kph = self.v_cruise_helper.v_cruise_kph
+    self.v_cruise_helper.initialize_v_cruise(car.CarState(vEgo=30.), False, False)
+    assert self.v_cruise_helper.v_cruise_kph == v_cruise_kph
+
+
+class TestVCruiseHelperPCM(VCruiseHelperPCMBase):
+  """
+  pcmCruise and pcmCruiseSpeed: the PCM always owns the set speed.
+  """
+  pcm_cruise_speed = True
+
+  def test_buttons_ignored(self):
+    """
+    Asserts cruise buttons never adjust the set speed, including on long presses.
+    """
+    for btn in (ButtonType.accelCruise, ButtonType.decelCruise):
+      self.update(enabled=True, speed=20., button=btn, pressed=True)
+      for _ in range(100):
+        self.update(enabled=True, speed=20.)
+        assert self.v_cruise_helper.button_timers[btn] == 0
+      self.update(enabled=True, speed=20., button=btn, pressed=False)
+
+      assert self.v_cruise_helper.v_cruise_kph == pytest.approx(20. * CV.MS_TO_KPH, abs=1e-3)
+
+  def test_follows_pcm_speed_enabled(self):
+    """
+    Asserts the set speed keeps mirroring the PCM while enabled.
+    """
+    for speed in (20., 25., 15.):
+      self.update(enabled=True, speed=speed)
+      assert self.v_cruise_helper.v_cruise_kph == pytest.approx(speed * CV.MS_TO_KPH, abs=1e-3)
+
+
+class TestVCruiseHelperPCMNoCruiseSpeed(VCruiseHelperPCMBase):
+  """
+  pcmCruise without pcmCruiseSpeed: the PCM handles engagement,
+  but we keep our own set speed while enabled.
+  """
+  pcm_cruise_speed = False
+
+  def enable(self, speed):
+    # the PCM speed is used as the initial set speed, own logic takes over one frame after enabling
+    self.update(enabled=False, speed=speed)
+    self.update(enabled=True, speed=speed)
+    assert self.v_cruise_helper.v_cruise_kph == pytest.approx(speed * CV.MS_TO_KPH, abs=1e-3)
+
+  def press(self, btn, speed):
+    for pressed in (True, False):
+      self.update(enabled=True, speed=speed, button=btn, pressed=pressed)
+
+  def test_own_set_speed_when_enabled(self):
+    """
+    Asserts changes in PCM speed are ignored while enabled, and picked up again after disabling.
+    """
+    self.enable(20.)
+    v_cruise_kph = self.v_cruise_helper.v_cruise_kph
+
+    for speed in (25., 15., 0.):
+      self.update(enabled=True, speed=speed)
+      assert self.v_cruise_helper.v_cruise_kph == v_cruise_kph
+      assert self.v_cruise_helper.v_cruise_cluster_kph == v_cruise_kph
+
+    self.update(enabled=False, speed=25.)
+    assert self.v_cruise_helper.v_cruise_kph == pytest.approx(25. * CV.MS_TO_KPH, abs=1e-3)
+
+  def test_adjust_speed(self):
+    """
+    Asserts speed changes on falling edges of buttons while enabled.
+    """
+    self.enable(20.)
+
+    for btn, delta in ((ButtonType.accelCruise, 1), (ButtonType.decelCruise, -1)):
+      v_cruise_kph = self.v_cruise_helper.v_cruise_kph
+
+      self.update(enabled=True, speed=20., button=btn, pressed=True)
+      assert self.v_cruise_helper.v_cruise_kph == v_cruise_kph
+
+      self.update(enabled=True, speed=20., button=btn, pressed=False)
+      assert self.v_cruise_helper.v_cruise_kph == pytest.approx(v_cruise_kph + delta, abs=0.1)
+      assert self.v_cruise_helper.v_cruise_cluster_kph == self.v_cruise_helper.v_cruise_kph
+
+  def test_buttons_ignored_when_disabled(self):
+    """
+    Asserts cruise buttons don't adjust the set speed while not enabled.
+    """
+    self.update(enabled=False, speed=20.)
+    for btn in (ButtonType.accelCruise, ButtonType.decelCruise):
+      for pressed in (True, False):
+        self.update(enabled=False, speed=20., button=btn, pressed=pressed)
+        assert self.v_cruise_helper.v_cruise_kph == pytest.approx(20. * CV.MS_TO_KPH, abs=1e-3)
+
+  def test_enable_with_button_held(self):
+    """
+    Asserts the button used to engage doesn't also adjust the set speed,
+    own set speed logic only starts once all buttons are released.
+    """
+    for btn in (ButtonType.accelCruise, ButtonType.decelCruise):
+      self.update(enabled=False, speed=20.)
+
+      # engage on rising edge, PCM speed is followed while the button is held
+      self.update(enabled=True, speed=20., button=btn, pressed=True)
+      for speed in (21., 22.):
+        self.update(enabled=True, speed=speed)
+        assert self.v_cruise_helper.v_cruise_kph == pytest.approx(speed * CV.MS_TO_KPH, abs=1e-3)
+
+      self.update(enabled=True, speed=22., button=btn, pressed=False)
+      assert self.v_cruise_helper.v_cruise_kph == pytest.approx(22. * CV.MS_TO_KPH, abs=1e-3)
+
+      # own set speed from here on
+      self.update(enabled=True, speed=30.)
+      assert self.v_cruise_helper.v_cruise_kph == pytest.approx(22. * CV.MS_TO_KPH, abs=1e-3)
+
+      self.update(enabled=False, speed=20.)
+
+  def test_minimum_set_speed(self):
+    """
+    Asserts the set speed can't be lowered below the minimum set speed.
+    """
+    self.enable(10.)
+    for _ in range(20):
+      self.press(ButtonType.decelCruise, 10.)
+
+    assert self.v_cruise_helper.v_cruise_kph == self.v_cruise_helper.v_cruise_min
+    assert self.v_cruise_helper.v_cruise_min > V_CRUISE_MIN
